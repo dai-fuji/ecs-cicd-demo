@@ -1,0 +1,202 @@
+name: Deploy Workflow
+
+# ----------------------------------------------------------------------
+# ワークフローのトリガー
+# ----------------------------------------------------------------------
+on:
+  push:
+    branches:
+      - 'devleop/**'  # 開発環境デプロイのトリガー
+      - 'stage/**'    # 検証環境デプロイのトリガー
+      - main          # 検証環境 + 本番環境デプロイのトリガー
+
+  workflow_dispatch: {} # 手動実行も許可
+
+# ----------------------------------------------------------------------
+# ワークフロー全体の環境変数
+# ----------------------------------------------------------------------
+env:
+  # バージョン番号を抽出（ブランチ名の/以降の文字列）
+  VERSION_TAG: ${{ contains(github.ref_name, '/') && split(github.ref_name, '/')[1] || '' }}
+  # コミットハッシュをイメージタグとして使用
+  COMMIT_SHA: ${{ github.sha }} 
+
+# ----------------------------------------------------------------------
+# 権限の設定
+# ----------------------------------------------------------------------
+permissions:
+  id-token: write # AWSへのOIDC認証トークン発行に必要
+  contents: read  # リポジトリのコードをチェックアウトするために必要
+
+# ======================================================================
+# 再利用可能なステップ定義（アンカー）
+# ======================================================================
+x-build-image-steps: &build_image_steps
+  - name: Checkout code
+    uses: actions/checkout@v4
+  - name: Configure AWS credentials Build
+    uses: aws-actions/configure-aws-credentials@v4
+    with:
+      role-to-assume: ${{ vars.BUILD_ROLE_ARN }}
+      aws-region: ap-northeast-1
+  - name: Login to Amazon ECR
+    id: login-ecr
+    uses: aws-actions/amazon-ecr-login@v2
+  - name: Build, tag, and push image to Amazon ECR
+    id: build-image
+    env:
+      ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      COMMIT_SHA: ${{ env.COMMIT_SHA }}
+      VERSION_TAG: ${{ env.VERSION_TAG }}
+    run: |
+      docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$COMMIT_SHA src/
+      docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$COMMIT_SHA $ECR_REGISTRY/$ECR_REPOSITORY:latest
+      if [ -n "$VERSION_TAG" ]; then
+        docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$COMMIT_SHA $ECR_REGISTRY/$ECR_REPOSITORY:$VERSION_TAG
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$VERSION_TAG
+      fi
+      docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+      docker push $ECR_REGISTRY/$ECR_REPOSITORY:$COMMIT_SHA
+      echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$COMMIT_SHA" >> $GITHUB_OUTPUT
+
+x-deploy-steps-base: &deploy_steps_base
+  - name: Checkout code
+    uses: actions/checkout@v4
+  - name: Configure AWS credentials Deploy
+    uses: aws-actions/configure-aws-credentials@v4
+    with:
+      role-to-assume: ${{ vars.DEPLOY_ROLE_ARN}}
+      aws-region: ap-northeast-1
+  - name: Render Amazon ECS task definition
+    id: render-task-def
+    uses: aws-actions/amazon-ecs-render-task-definition@v1
+    with:
+      task-definition: taskdef/task-definition-${{ vars.ENV }}.json
+      container-name: ${{ vars.ECS_CONTAINER_NAME}}
+      image: ${{ env.IMAGE_URI }}
+  - name: Deploy Amazon ECS task definition
+    uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+    with:
+      task-definition: ${{ steps.render-task-def.outputs.task-definition }}
+      service: ${{ vars.ECS_SERVICE_NAME }}
+      cluster: ${{ vars.ECS_CLUSTER_NAME }}
+      wait-for-service-stability: true
+
+x-sns-notify-steps-base: &sns_notify_steps_base
+  - name: Configure AWS credentials Build
+    uses: aws-actions/configure-aws-credentials@v4
+    with:
+      role-to-assume: ${{ vars.BUILD_ROLE_ARN }}
+      aws-region: ap-northeast-1
+  - name: Send email notification
+    env:
+      SNS_MESSAGE_BODY: ${{ env.SNS_MESSAGE_BODY }}
+      SNS_TOPIC_ARN: ${{ env.SNS_TOPIC_ARN }}
+    run: |
+      aws sns publish --topic-arn "$SNS_TOPIC_ARN" --message "$SNS_MESSAGE_BODY"
+
+x-approval-steps: &approval_steps
+  - name: Approval confirmation
+    run: echo "承認されました。"
+
+# ======================================================================
+# ジョブの定義
+# ======================================================================
+jobs:
+  image-build-dev:
+    name: Image Build and Push (Dev)
+    if: startsWith(github.ref_name, 'devleop/')
+    runs-on: ubuntu-latest
+    environment: develop
+    outputs:
+      image-uri: ${{ steps.build-image.outputs.image }}
+      commit-sha: ${{ env.COMMIT_SHA }}
+    steps: *build_image_steps
+
+  deploy-dev:
+    name: Deploy to develop
+    if: startsWith(github.ref_name, 'devleop/')
+    runs-on: ubuntu-latest
+    needs: image-build-dev
+    environment: develop
+    timeout-minutes: 60
+    env:
+      IMAGE_URI: ${{ needs.image-build-dev.outputs.image-uri }}
+    steps: *deploy_steps_base
+
+
+  image-build-stage:
+    name: Image Build and Push (Stage/Prod)
+    if: startsWith(github.ref_name, 'stage/') || github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    environment: stage
+    outputs:
+      image-uri: ${{ steps.build-image.outputs.image }}
+      commit-sha: ${{ env.COMMIT_SHA }}
+    steps: *build_image_steps
+
+  deploy-stage:
+    name: Deploy to stage
+    if: startsWith(github.ref_name, 'stage/') || github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    needs: image-build-stage
+    environment: stage
+    timeout-minutes: 60
+    env:
+      IMAGE_URI: ${{ needs.image-build-stage.outputs.image-uri }}
+    steps: *deploy_steps_base
+
+
+  notify-approvalGL:
+    name: Notify approvalGL
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    needs: deploy-stage
+    environment: stage
+    env:
+      SNS_MESSAGE_BODY: |
+        test
+    steps: *sns_notify_steps_base
+
+
+  approvalGL:
+    name: approvalGL
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    environment:
+      name: approvalGL
+    needs: notify-approvalGL
+    steps: *approval_steps
+
+  notify-approval:
+    name: Notify approval
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    needs: approvalGL
+    environment: stage
+    env:
+      SNS_MESSAGE_BODY: |
+        test
+      SNS_TOPIC_ARN: ${{ vars.SNS_TOPIC_ARN }}
+    steps: *sns_notify_steps_base
+
+  approval:
+    name: approval
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    environment:
+      name: approval
+    needs: notify-approval
+    steps: *approval_steps
+
+  deploy-prod:
+    name: Deploy to prod
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    needs: [approval, image-build-stage]
+    environment: prod
+    timeout-minutes: 60
+    env:
+      IMAGE_URI: ${{ needs.image-build-stage.outputs.image-uri }}
+    steps: *deploy_steps_base
